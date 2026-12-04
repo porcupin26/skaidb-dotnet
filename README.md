@@ -172,7 +172,7 @@ foreach (var row in conn.Stream("SELECT ...", SkaidbConsistency.One)) { ... }
 
 ### Session settings
 
-A session carries, besides its database, two settings that are made with
+A session carries, besides its database, three settings that are made with
 ordinary statements:
 
 ```csharp
@@ -181,18 +181,59 @@ set.CommandText = "SET CONSISTENCY ALL";            // every statement of the se
 set.ExecuteNonQuery();                              // whatever level its request carries
 set.CommandText = "SET SCAN BUDGET ROWS 100000";    // a statement that would read more is refused:
 set.ExecuteNonQuery();                              // `resource limit: scan budget exceeded …`
+set.CommandText = "SET SEARCH WAIT ON";             // a write answers once its rows are searchable
+set.ExecuteNonQuery();                              // (the same as conn.SetSearchWait(true))
 ```
 
-`SET CONSISTENCY DEFAULT` (server 0.349 or later) and `SET SCAN BUDGET
-DEFAULT` clear them. The driver notes each such statement the server
-accepted — a text that is exactly one `SET CONSISTENCY …` or one `SET SCAN
-BUDGET …`, keywords in any case, an optional `;`, `--` comments skipped —
-and keeps the last of each kind; one that ends in `DEFAULT` clears what it
-kept. When the connection [re-dials](#reconnect-and-errors) they are sent
-again, behind the `USE` and before the statement that needed the dial, so a
-session outlives the socket it was set up on. `Close()` ends the session:
-the next `Open()` starts one in the connection's `Database` with nothing
-set.
+`SET CONSISTENCY DEFAULT` (server 0.349 or later), `SET SCAN BUDGET
+DEFAULT` and `SET SEARCH WAIT OFF` / `SET SEARCH WAIT DEFAULT` clear them.
+The driver notes each such statement the server accepted — a text that is
+exactly one `SET CONSISTENCY …`, one `SET SCAN BUDGET …` or one `SET SEARCH
+WAIT …`, keywords in any case, an optional `;`, `--` comments skipped — and
+keeps the last of each kind; one that ends in `DEFAULT` (or `SET SEARCH WAIT
+OFF`) clears what it kept, and one the server refused is not noted. When
+the connection [re-dials](#reconnect-and-errors) they are sent again, behind
+the `USE` and before the statement that needed the dial — the consistency
+override, then the scan budget, then the search wait — so a session
+outlives the socket it was set up on. `Close()` ends the session: the next
+`Open()` starts one in the connection's `Database` with nothing set.
+
+### Searchable writes (`SET SEARCH WAIT`)
+
+A write answers once it is applied; its rows become searchable through a
+full-text search index a moment later. When a search right after a write
+must see it, turn the session's search wait on:
+
+```csharp
+conn.SetSearchWait(true);                           // SET SEARCH WAIT ON (or await conn.SetSearchWaitAsync(true))
+using (var ins = conn.CreateCommand())
+{
+    ins.CommandText = "INSERT INTO notes (id, body) VALUES (?, ?)";
+    ins.Parameters.Add(9L);
+    ins.Parameters.Add("hello world");
+    ins.ExecuteNonQuery();                          // answers once the row is searchable
+}
+using (var hits = conn.CreateCommand())
+{
+    hits.CommandText = "SELECT id FROM notes WHERE MATCH(body, 'hello')";
+    using var r = hits.ExecuteReader();             // sees row 9
+}
+conn.SetSearchWait(false);                          // SET SEARCH WAIT DEFAULT
+```
+
+With it on, an `INSERT`, `UPDATE` or `DELETE` outside a transaction answers
+only once its rows are searchable (full-text search indexes committed on
+the members holding them), up to the statement timeout. A wait that fell
+short throws `cluster error: search wait not met: the write is applied, but
+N of M members …` — the write **is** applied; do not repeat it. It has no
+effect inside a transaction: neither the transaction's writes nor its
+`COMMIT` wait. `SetSearchWait(bool)` and the statement are one setting,
+kept, sent again and [put back by a pool](#pooling) like the others.
+
+Turn it on only once every member of the cluster runs a skaidb release that
+knows `SET SEARCH WAIT`: a re-dialled connection sends it again, a member of
+an earlier release refuses it, and with it every statement after it on that
+connection.
 
 ## Statements
 
@@ -564,11 +605,13 @@ members.
 
 Every borrower gets the pool's own session: the connection string's
 `Database` (`default` when it names none), no consistency override, no scan
-budget, no transaction open. What a borrower did to its session — `USE`,
-`SET CONSISTENCY`, `SET SCAN BUDGET`, a `BEGIN` it did not end — lasts for
-its checkout: `Release()` puts the session back (`ROLLBACK`, `USE`, `SET
-SCAN BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT`, only the ones needed), or
-disposes the connection when it cannot.
+budget, no search wait, no transaction open. What a borrower did to its
+session — `USE`, `SET CONSISTENCY`, `SET SCAN BUDGET`, `SET SEARCH WAIT ON`
+(or `SetSearchWait(true)`), a `BEGIN` it did not end — lasts for its
+checkout: `Release()` puts the session back (`ROLLBACK`, `USE`, `SET SCAN
+BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`, only
+the ones needed: a borrower that turned the search wait on and off again
+costs nothing), or disposes the connection when it cannot.
 
 Do not return a `Stream()` enumerable out of `WithConnection`: it
 is lazy, and the connection would go back to the pool before the first row
@@ -631,12 +674,14 @@ Every error the driver raises is a `SkaidbException` (a `DbException`).
   session and clears the prepared-statement cache. The session is its
   database — the connection string's `Database`, or the one entered last
   since, with `ChangeDatabase()` or with a `USE` statement the server
-  accepted — and the settings made with `SET CONSISTENCY …` and `SET SCAN
-  BUDGET …` statements ([Session settings](#session-settings)): the driver
-  sends `USE`, then the consistency override, then the scan budget, before
+  accepted — and the settings made with `SET CONSISTENCY …`, `SET SCAN
+  BUDGET …` and `SET SEARCH WAIT ON` statements ([Session
+  settings](#session-settings)): the driver sends `USE`, then the
+  consistency override, then the scan budget, then the search wait, before
   the statement. If one of them is refused on the new connection the
   statement fails with that error and is not sent: it never runs in another
-  database, at another consistency or past a limit the application set. A
+  database, at another consistency, past a limit or without the search wait
+  the application set. A
   session whose database was dropped is left with `USE`: a `USE` statement
   (or `ChangeDatabase()`) is sent on the new connection without first
   entering the database it leaves.
@@ -723,7 +768,9 @@ SELECT client_name, client_version FROM drivers;   -- dotnet | 1.5.2
   pool on its seeds), a `COMMIT` refused for a conflict
   (`SkaidbTransactionConflictException`) a standalone server ≥ 0.346, `SET
   CONSISTENCY DEFAULT` a server ≥ 0.349 (on an older one a pooled connection
-  whose borrower set a consistency override is closed instead of kept).
+  whose borrower set a consistency override is closed instead of kept), `SET
+  SEARCH WAIT` and `SetSearchWait()` a server ≥ 0.362 on every member (an
+  older one refuses it, and nothing is noted).
 - **Wire protocol**: <https://skaidb.org/docs/PROTOCOL.html>.
 
 ## Conformance

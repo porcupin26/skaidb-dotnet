@@ -1,5 +1,5 @@
 // What one borrower of a pooled connection leaves on its session — the
-// database, a consistency override, a scan budget, an open transaction — and
+// database, a consistency override, a scan budget, a search wait, an open transaction — and
 // what the next borrower finds: against the fake server that keeps sessions,
 // asserted by the session each statement actually ran in.
 
@@ -126,6 +126,7 @@ public class PoolSessionTests
     [Theory]
     [InlineData("USE other", "USE \"default\"")]
     [InlineData("SET SCAN BUDGET ROWS 1", "SET SCAN BUDGET DEFAULT")]
+    [InlineData("SET SEARCH WAIT ON", "SET SEARCH WAIT DEFAULT")]
     [InlineData("SET CONSISTENCY ONE", "SET CONSISTENCY DEFAULT")]
     [InlineData("BEGIN", "ROLLBACK")]
     public void Only_what_the_borrower_changed_is_put_back(string changed, string putBack)
@@ -174,6 +175,57 @@ public class PoolSessionTests
         pool.Release(held);
     }
 
+    [Fact]
+    public void A_borrower_s_search_wait_is_put_back_with_one_SET_SEARCH_WAIT_DEFAULT_in_its_place_in_the_order()
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var pool = Pool(srv, "app");
+        pool.WithConnection(c =>
+        {
+            c.SetSearchWait(true);
+            Exec(c, "BEGIN");
+            Exec(c, "USE other");
+            Exec(c, "SET CONSISTENCY ALL");
+            Exec(c, "SET SCAN BUDGET ROWS 1");
+            return 0;
+        });
+        Assert.Equal(new[] { "ROLLBACK", Use("app"), "SET SCAN BUDGET DEFAULT", "SET SEARCH WAIT DEFAULT", "SET CONSISTENCY DEFAULT" },
+            d.Log.TakeLast(5).Select(l => l.Sql));
+        int logged = d.Log.Length;
+        pool.WithConnection(c => Exec(c, "INSERT INTO notes (id, body) VALUES (80, 'x')"));
+        Assert.Equal(new Sessions.Ran("INSERT INTO notes (id, body) VALUES (80, 'x')", "app", "QUORUM", null, false, srv.Accepted[0]),
+            d.Log[^1]);                                                          // no search wait of someone else's
+        Assert.Single(d.Since(logged));
+
+        // Lost in the next borrower's hands: nothing of it comes back either.
+        var held = pool.Acquire();
+        logged = d.Log.Length;
+        srv.CloseAll(seenBy: held);
+        Rows(held);
+        Assert.Equal(new[] { Use("app"), Count }, d.Since(logged));
+        Assert.False(d.Log[^1].SearchWait);
+        pool.Release(held);
+    }
+
+    [Fact]
+    public void A_borrower_that_turned_the_search_wait_on_and_off_again_costs_no_round_trip()
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var pool = Pool(srv, "");
+        pool.WithConnection(c =>
+        {
+            Exec(c, "SET SEARCH WAIT ON");
+            Exec(c, "SET SEARCH WAIT OFF");
+            c.SetSearchWait(true);
+            c.SetSearchWait(false);
+            return 0;
+        });
+        Assert.Equal(new[] { "SET SEARCH WAIT ON", "SET SEARCH WAIT OFF", "SET SEARCH WAIT ON", "SET SEARCH WAIT DEFAULT" },
+            d.Since(0));                                                         // the borrower's own, nothing added
+    }
+
     // ---- a transaction left open ----------------------------------------------------------
 
     [Fact]
@@ -208,6 +260,7 @@ public class PoolSessionTests
     [Theory]
     [InlineData("SET CONSISTENCY DEFAULT")]                                      // a server before 0.349 does not know it
     [InlineData("SET SCAN BUDGET DEFAULT")]
+    [InlineData("SET SEARCH WAIT DEFAULT")]
     [InlineData("USE \"app\"")]
     [InlineData("ROLLBACK")]
     public void A_connection_that_cannot_be_put_back_is_closed_and_the_next_borrower_gets_a_new_one(string refused)
@@ -224,6 +277,7 @@ public class PoolSessionTests
             Exec(c, "INSERT INTO notes (id, body) VALUES (70, 'never committed')");
             Exec(c, "USE other");
             Exec(c, "SET SCAN BUDGET ROWS 1");
+            Exec(c, "SET SEARCH WAIT ON");
             Exec(c, "SET CONSISTENCY ALL");
             return 0;
         });

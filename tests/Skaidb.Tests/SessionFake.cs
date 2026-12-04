@@ -1,6 +1,6 @@
 // An in-process server that keeps what a real one keeps per connection: the
-// session. Its database, its consistency override, its scan budget and its
-// open transaction live and die with the socket, so a test can assert where,
+// session. Its database, its consistency override, its scan budget, its
+// search wait and its open transaction live and die with the socket, so a test can assert where,
 // and under which settings, a statement actually ran.
 
 using System;
@@ -12,12 +12,13 @@ namespace Skaidb.Tests;
 
 /// <summary>
 /// A fake standalone server with sessions. A connection starts in the
-/// database <c>default</c>, with no consistency override, no scan budget and
-/// no transaction. It understands
+/// database <c>default</c>, with no consistency override, no scan budget, no
+/// search wait and no transaction. It understands
 /// <list type="bullet">
 /// <item><c>USE [DATABASE] name</c> (an Error for a database it does not have, or that is <see cref="Dropped"/>);</item>
 /// <item><c>SET CONSISTENCY ONE|QUORUM|ALL|DEFAULT</c> — the override every later statement runs at; <c>DEFAULT</c> is a parse error on an <see cref="Old"/> server;</item>
 /// <item><c>SET SCAN BUDGET ROWS n [BYTES n]</c>, <c>BYTES n [ROWS n]</c>, <c>DEFAULT</c>;</item>
+/// <item><c>SET SEARCH WAIT ON|OFF|DEFAULT</c> (a parse error on a server <see cref="WithoutSearchWait"/>);</item>
 /// <item><c>BEGIN [TRANSACTION]</c>, <c>COMMIT [TRANSACTION]</c>, <c>ROLLBACK [TRANSACTION]</c>, answered as a real server answers them with and without a transaction open;</item>
 /// <item><c>SELECT count(*) FROM notes</c>, <c>SELECT id FROM notes</c> (a scan: refused past the session's row budget) and <c>INSERT INTO notes (id, body) VALUES (n, …)</c> against the table <c>notes</c> of the session's database. An insert inside a transaction is seen by its own session and by nobody else until the COMMIT, and is gone when the connection closes first.</item>
 /// </list>
@@ -37,13 +38,16 @@ public sealed class Sessions
     /// <param name="Budget">The session's scan budget in rows, or null.</param>
     /// <param name="InTransaction">Whether the session had a transaction open.</param>
     /// <param name="Socket">The connection it arrived on.</param>
-    public sealed record Ran(string Sql, string Database, string Level, long? Budget, bool InTransaction, FakeConnection Socket);
+    /// <param name="SearchWait">Whether the session's search wait was on.</param>
+    public sealed record Ran(string Sql, string Database, string Level, long? Budget, bool InTransaction, FakeConnection Socket,
+        bool SearchWait = false);
 
     private sealed class Session
     {
         public string Database = "default";
         public string? Level;
         public long? Budget;
+        public bool SearchWait;
         public List<(string Database, long Id)>? Pending;
     }
 
@@ -70,6 +74,9 @@ public sealed class Sessions
 
     /// <summary>A server before 0.349: <c>SET CONSISTENCY DEFAULT</c> is a parse error.</summary>
     public volatile bool Old;
+
+    /// <summary>A server of a release before SET SEARCH WAIT: the statement is a parse error.</summary>
+    public volatile bool WithoutSearchWait;
 
     /// <summary>
     /// Refuse a statement: the error to answer it with, or null to run it.
@@ -179,7 +186,8 @@ public sealed class Sessions
     private IEnumerable<byte[]> Statement(string sql, List<object?>? values, FakeConnection conn, byte level, bool streamed)
     {
         if (!_sessions.TryGetValue(conn, out var session)) _sessions[conn] = session = new Session();
-        _log.Add(new Ran(sql, session.Database, session.Level ?? Levels[level], session.Budget, session.Pending is not null, conn));
+        _log.Add(new Ran(sql, session.Database, session.Level ?? Levels[level], session.Budget, session.Pending is not null, conn,
+            session.SearchWait));
 
         string text = SkipComments(sql).Trim();
         if (text.EndsWith(';')) text = text.Substring(0, text.Length - 1).TrimEnd();
@@ -244,6 +252,15 @@ public sealed class Sessions
                 }
                 if (!any) return new[] { F.Error("parse error: expected SET SCAN BUDGET: ROWS <n>, BYTES <n>, or DEFAULT") };
                 session.Budget = rows;
+                return new[] { F.Ddl() };
+            }
+            case "SET" when Word(1, "SEARCH") && Word(2, "WAIT"):
+            {
+                if (WithoutSearchWait)
+                    return new[] { F.Error("parse error: expected CONSISTENCY or SCAN BUDGET after SET") };
+                if (words.Length != 4 || !(Word(3, "ON") || Word(3, "OFF") || Word(3, "DEFAULT")))
+                    return new[] { F.Error("parse error: expected SET SEARCH WAIT ON, OFF, or DEFAULT") };
+                session.SearchWait = Word(3, "ON");
                 return new[] { F.Ddl() };
             }
             case "BEGIN":

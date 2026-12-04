@@ -1,5 +1,5 @@
-// The session settings an application makes with SET CONSISTENCY and SET
-// SCAN BUDGET, across a re-dial: against the fake server that keeps them per
+// The session settings an application makes with SET CONSISTENCY, SET SCAN
+// BUDGET and SET SEARCH WAIT, across a re-dial: against the fake server that keeps them per
 // connection, asserted by the settings each statement actually ran under.
 
 using System;
@@ -297,6 +297,228 @@ public class SessionSettingsTests
         srv.CloseAll(seenBy: c);
         Assert.Equal(new[] { 1L, 2L, 3L }, Ids(c));
         Assert.Equal(new[] { "USE \"app\"", Scan }, d.Since(logged));
+    }
+
+    // ---- SET SEARCH WAIT -----------------------------------------------------------------
+
+    private const string Write = "INSERT INTO notes (id, body) VALUES (9, 'after')";
+
+    [Theory]
+    [InlineData("SET SEARCH WAIT ON", "SET SEARCH WAIT ON")]
+    [InlineData("set search wait on;", "set search wait on")]
+    [InlineData("SET SEARCH WAIT ON -- searchable before the answer", "SET SEARCH WAIT ON")]
+    [InlineData("-- writes\n  Set\tSearch Wait\n On ;\n", "Set\tSearch Wait\n On")]
+    public void A_search_wait_set_with_a_statement_is_set_again_after_a_re_dial(string set, string sentAgain)
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+        Assert.Equal(0, Exec(c, set));
+        Exec(c, "INSERT INTO notes (id, body) VALUES (8, 'before')");
+        Assert.True(d.Log[^1].SearchWait);
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+
+        // The write after the loss waits as the one before it did.
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { "USE \"app\"", sentAgain, Write }, d.Since(logged));   // after the database, before the statement
+        Assert.True(d.Log[^1].SearchWait);
+        Assert.Single(d.Log.Skip(logged).Select(l => l.Socket).Distinct());
+        Assert.Equal(2, srv.Connections);
+    }
+
+    [Fact]
+    public void All_three_settings_are_made_again_consistency_then_scan_budget_then_search_wait()
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv);
+        Exec(c, "SET SEARCH WAIT ON");                                           // set in the other order
+        Exec(c, "SET SCAN BUDGET ROWS 1");
+        Exec(c, "SET CONSISTENCY ALL");
+        Exec(c, "USE app");
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        BudgetExceeded(c);
+        Assert.Equal(new[] { "USE \"app\"", "SET CONSISTENCY ALL", "SET SCAN BUDGET ROWS 1", "SET SEARCH WAIT ON", Scan },
+            d.Since(logged));
+        Assert.Equal(new Sessions.Ran(Scan, "app", "ALL", 1L, false, srv.Accepted[1], true), d.Log[^1]);
+    }
+
+    [Theory]
+    [InlineData("SET SEARCH WAIT OFF")]
+    [InlineData("SET SEARCH WAIT DEFAULT")]
+    [InlineData("set search wait off; -- back to answering at once")]
+    public void A_search_wait_turned_off_or_back_to_DEFAULT_is_not_made_again(string off)
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+        Exec(c, "SET SEARCH WAIT ON");
+        Exec(c, "SET SCAN BUDGET ROWS 5");
+        Exec(c, off);
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { "USE \"app\"", "SET SCAN BUDGET ROWS 5", Write }, d.Since(logged));
+        Assert.False(d.Log[^1].SearchWait);
+    }
+
+    [Fact]
+    public void A_refused_SET_SEARCH_WAIT_is_not_noted()
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+        // A server that does not know it, or a value it does not take: the
+        // session is as it was, and so is what the driver knows of it.
+        d.WithoutSearchWait = true;
+        Assert.StartsWith("parse error", Assert.Throws<SkaidbException>(() => Exec(c, "SET SEARCH WAIT ON")).Message);
+        Assert.StartsWith("parse error", Assert.Throws<SkaidbException>(() => c.SetSearchWait(true)).Message);
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { "USE \"app\"", Write }, d.Since(logged));
+
+        d.WithoutSearchWait = false;
+        Exec(c, "SET SEARCH WAIT ON");
+        Assert.StartsWith("parse error", Assert.Throws<SkaidbException>(() => Exec(c, "SET SEARCH WAIT SOMETIMES")).Message);
+        logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(4L, Rows(c));
+        Assert.Equal(new[] { "USE \"app\"", "SET SEARCH WAIT ON", Count }, d.Since(logged));  // the accepted ON, still
+    }
+
+    [Fact]
+    public void SetSearchWait_and_the_statement_are_one_setting()
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+
+        c.SetSearchWait(true);
+        Assert.Equal("SET SEARCH WAIT ON", d.Log[^1].Sql);
+        Exec(c, "SET SEARCH WAIT OFF");                                          // the statement turns the method's off
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { "USE \"app\"", Write }, d.Since(logged));
+
+        Exec(c, "SET SEARCH WAIT ON");
+        c.SetSearchWait(false);                                                  // the method turns the statement's off
+        Assert.Equal("SET SEARCH WAIT DEFAULT", d.Log[^1].Sql);
+        logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(3L + 1, Rows(c));
+        Assert.Equal(new[] { "USE \"app\"", Count }, d.Since(logged));
+
+        Assert.True(c.SetSearchWaitAsync(true).IsCompletedSuccessfully);        // answered synchronously
+        logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(4L, Rows(c));
+        Assert.Equal(new[] { "USE \"app\"", "SET SEARCH WAIT ON", Count }, d.Since(logged));
+        Assert.True(d.Log[^1].SearchWait);
+
+        // A cancelled token sends nothing; a refusal faults the task.
+        logged = d.Log.Length;
+        var cancelled = c.SetSearchWaitAsync(false, new System.Threading.CancellationToken(true));
+        Assert.True(cancelled.IsCanceled);
+        Assert.Empty(d.Since(logged));
+        d.WithoutSearchWait = true;
+        var refused = c.SetSearchWaitAsync(false);
+        Assert.True(refused.IsFaulted);
+        Assert.StartsWith("parse error", refused.Exception!.InnerException!.Message);
+    }
+
+    [Fact]
+    public void A_search_wait_refused_on_the_new_connection_fails_the_statement_which_never_runs_without_it()
+    {
+        // A member of an earlier release took over: it refuses the wait,
+        // and with it every statement after it on that connection.
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+        c.SetSearchWait(true);
+        d.WithoutSearchWait = true;
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.StartsWith("parse error", Assert.Throws<SkaidbException>(() => Exec(c, Write)).Message);
+        Assert.Equal(new[] { "USE \"app\"", "SET SEARCH WAIT ON" }, d.Since(logged));
+        Assert.Equal(3, d.Rows("app"));
+        Assert.False(c.IsUsable);
+
+        d.WithoutSearchWait = false;
+        Assert.Equal(1, Exec(c, Write));
+        Assert.True(d.Log[^1].SearchWait);
+    }
+
+    [Theory]
+    [InlineData("DbBatch")]
+    [InlineData("Stream")]
+    [InlineData("ExecuteNonQueryAsync")]
+    public void A_search_wait_is_noted_whichever_way_the_statement_is_run(string way)
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+        switch (way)
+        {
+            case "DbBatch":
+                using (var batch = c.CreateBatch())
+                {
+                    batch.BatchCommands.Add("SET SEARCH WAIT ON");
+                    batch.ExecuteNonQuery();
+                }
+                break;
+            case "Stream":
+                Assert.Empty(c.Stream("SET SEARCH WAIT ON").ToList());
+                break;
+            default:
+                using (var cmd = c.CreateCommand())
+                {
+                    cmd.CommandText = "SET SEARCH WAIT ON";
+                    Wait(cmd.ExecuteNonQueryAsync());
+                }
+                break;
+        }
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { "USE \"app\"", "SET SEARCH WAIT ON", Write }, d.Since(logged));
+    }
+
+    [Theory]
+    [InlineData("SET SEARCH WAIT ON; SELECT 1")]
+    [InlineData("SET SEARCHWAIT ON")]
+    [InlineData("SET SEARCH WAITING ON")]
+    [InlineData("SET SEARCH")]
+    [InlineData("SELECT 'SET SEARCH WAIT ON'")]
+    [InlineData("-- SET SEARCH WAIT ON")]
+    public void A_text_that_is_not_exactly_one_SET_SEARCH_WAIT_is_left_alone(string sql)
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer((req, conn) => req.Op == 1 && req.Sql == sql ? new[] { F.Ddl() } : d.Handle(req, conn));
+        using var c = Connect(srv, "Database=app");
+        Exec(c, sql);
+        int logged = d.Log.Length;
+        srv.CloseAll(seenBy: c);
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { "USE \"app\"", Write }, d.Since(logged));
+    }
+
+    [Fact]
+    public void Close_forgets_the_search_wait()
+    {
+        var d = new Sessions();
+        using var srv = new FakeServer(d.Handle);
+        using var c = Connect(srv, "Database=app");
+        c.SetSearchWait(true);
+        c.Close();
+        c.Open();
+        int logged = d.Log.Length;
+        Assert.Equal(1, Exec(c, Write));
+        Assert.Equal(new[] { Write }, d.Since(logged));
+        Assert.False(d.Log[^1].SearchWait);
     }
 
     // ---- a pool, Close() -----------------------------------------------------------------

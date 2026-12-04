@@ -76,8 +76,8 @@ is how the array above gets through; it has no SQL literal form.
 reconnect). Without it, statements run in the server's default database.
 `conn.ChangeDatabase("other")` or a `USE other` statement moves the session,
 and from then on that is the database a reconnect enters. A reconnect also
-sets again what the session set with `SET CONSISTENCY …` and `SET SCAN
-BUDGET …` statements.
+sets again what the session set with `SET CONSISTENCY …`, `SET SCAN
+BUDGET …` and `SET SEARCH WAIT ON` statements (or `SetSearchWait(true)`).
 
 ## Anonymous connections
 

@@ -453,16 +453,18 @@ public sealed class SkaidbConnection : DbConnection
     public IReadOnlyList<string> Seeds { get; private set; } = Array.Empty<string>();
 
     /// <summary>
-    /// The session's consistency override and its scan budget, as the
-    /// application set them: the <c>SET CONSISTENCY …</c> and the <c>SET SCAN
-    /// BUDGET …</c> statement the server accepted last (see NoteStatement),
-    /// without their comments; null when there is none, or it was cleared
-    /// with <c>… DEFAULT</c>. Session state like the database: a re-dial
-    /// sends them again before the statement it was made for (OpenCore).
-    /// <see cref="Close"/> ends the session and forgets them.
+    /// The session's consistency override, its scan budget and its search
+    /// wait, as the application set them: the <c>SET CONSISTENCY …</c>, the
+    /// <c>SET SCAN BUDGET …</c> and the <c>SET SEARCH WAIT ON</c> statement
+    /// the server accepted last (see NoteStatement), without their comments;
+    /// null when there is none, or it was cleared with <c>… DEFAULT</c> (or
+    /// <c>SET SEARCH WAIT OFF</c>). Session state like the database: a
+    /// re-dial sends them again before the statement it was made for
+    /// (OpenCore). <see cref="Close"/> ends the session and forgets them.
     /// </summary>
     private string? _setConsistency;
     private string? _setScanBudget;
+    private string? _setSearchWait;
 
     /// <summary>
     /// The live socket's session is NOT in <see cref="Database"/> yet: the
@@ -664,12 +666,14 @@ public sealed class SkaidbConnection : DbConnection
             }
             // So are the settings the application made with SET: behind the
             // database and before the statement this dial is for, the
-            // consistency override, then the scan budget. One that the new
-            // connection refuses fails the dial, and with it the statement:
-            // it must not read at another consistency, or past a limit,
-            // than the application set.
+            // consistency override, then the scan budget, then the search
+            // wait. One that the new connection refuses fails the dial, and
+            // with it the statement: it must not read at another
+            // consistency, or past a limit, or write without the wait, than
+            // the application set.
             if (_setConsistency is string consistency) Query(consistency, Consistency);
             if (_setScanBudget is string budget) Query(budget, Consistency);
+            if (_setSearchWait is string searchWait) Query(searchWait, Consistency);
         }
         catch (SkaidbException)
         {
@@ -790,20 +794,21 @@ public sealed class SkaidbConnection : DbConnection
     /// <summary>
     /// Whether the last borrower left the session other than a pool hands
     /// one out: in another database than <paramref name="home"/>, with a
-    /// consistency override or a scan budget set, or with a transaction
-    /// open. Read from what the driver noted; costs nothing.
+    /// consistency override, a scan budget or a search wait set, or with a
+    /// transaction open. Read from what the driver noted; costs nothing.
     /// </summary>
     internal bool SessionMoved(string home) =>
-        _transaction || _setConsistency is not null || _setScanBudget is not null || _databasePending
-        || _database != home;
+        _transaction || _setConsistency is not null || _setScanBudget is not null || _setSearchWait is not null
+        || _databasePending || _database != home;
 
     /// <summary>
     /// Put the session back as a pool hands one out, sending only what the
     /// notes say is needed: <c>ROLLBACK</c> for a transaction left open,
     /// then <c>USE</c> of <paramref name="home"/> (<c>default</c> for a pool
-    /// that names no database), <c>SET SCAN BUDGET DEFAULT</c> and <c>SET
-    /// CONSISTENCY DEFAULT</c>. The notes go with it, so a later re-dial
-    /// restores the pool's session and not that borrower's. False when one
+    /// that names no database), <c>SET SCAN BUDGET DEFAULT</c>, <c>SET
+    /// SEARCH WAIT DEFAULT</c> and <c>SET CONSISTENCY DEFAULT</c>. The notes
+    /// go with it, so a later re-dial restores the pool's session and not
+    /// that borrower's. False when one
     /// of them failed (a server before 0.349 refuses <c>SET CONSISTENCY
     /// DEFAULT</c>; the connection is gone): the caller closes the
     /// connection instead of pooling it.
@@ -830,6 +835,11 @@ public sealed class SkaidbConnection : DbConnection
             {
                 Query("SET SCAN BUDGET DEFAULT", Consistency);
                 _setScanBudget = null;
+            }
+            if (_setSearchWait is not null)
+            {
+                Query("SET SEARCH WAIT DEFAULT", Consistency);
+                _setSearchWait = null;
             }
             if (_setConsistency is not null)
             {
@@ -1102,6 +1112,42 @@ public sealed class SkaidbConnection : DbConnection
         _database = databaseName;
     }
 
+    /// <summary>
+    /// Turn the session's search wait on or off: sends <c>SET SEARCH WAIT
+    /// ON</c> when <paramref name="on"/>, else <c>SET SEARCH WAIT
+    /// DEFAULT</c>. With it on, an <c>INSERT</c>, <c>UPDATE</c> or
+    /// <c>DELETE</c> outside a transaction answers only once its rows are
+    /// searchable (full-text search indexes committed on the members
+    /// holding them, up to the statement timeout). This method and the
+    /// statement are one setting: either one is kept as session state, sent
+    /// again after a re-dial and put back by a pool.
+    /// </summary>
+    public void SetSearchWait(bool on)
+    {
+        using var cmd = CreateCommand();
+        cmd.CommandText = on ? "SET SEARCH WAIT ON" : "SET SEARCH WAIT DEFAULT";
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// <see cref="SetSearchWait"/> as a task, the way the driver's other
+    /// Async methods answer: a token cancelled beforehand sends nothing, a
+    /// failure faults the task (the statement runs synchronously).
+    /// </summary>
+    public Task SetSearchWaitAsync(bool on, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+        try
+        {
+            SetSearchWait(on);
+            return Task.CompletedTask;
+        }
+        catch (Exception e)
+        {
+            return Task.FromException(e);
+        }
+    }
+
     /// <summary>One change captured by a stream.</summary>
     public sealed record StreamEvent(string Id, string Op, object? Key, object? Ts, object? Doc);
 
@@ -1203,6 +1249,7 @@ public sealed class SkaidbConnection : DbConnection
         // starts another, in the connection's Database.
         _setConsistency = null;
         _setScanBudget = null;
+        _setSearchWait = null;
         _databasePending = false;
         // And a transaction a BEGIN opened on it: the server discards it
         // with the connection, as the application that closes one expects.
@@ -2274,13 +2321,24 @@ public sealed class SkaidbConnection : DbConnection
             _database = database;
             _databasePending = false;
         }
-        // So did a SET CONSISTENCY or a SET SCAN BUDGET: the last one of
-        // each kind is kept, to be sent again on the next dial, and one
-        // that ends in DEFAULT clears what was kept.
-        else if (TryReadSetting(sql, out bool scanBudget, out string? setting))
+        // So did a SET CONSISTENCY, a SET SCAN BUDGET or a SET SEARCH WAIT:
+        // the last one of each kind is kept, to be sent again on the next
+        // dial, and one that ends in DEFAULT (or SET SEARCH WAIT OFF) clears
+        // what was kept.
+        else if (TryReadSetting(sql, out SessionSetting kind, out string? setting))
         {
-            if (scanBudget) _setScanBudget = setting;
-            else _setConsistency = setting;
+            switch (kind)
+            {
+                case SessionSetting.ScanBudget:
+                    _setScanBudget = setting;
+                    break;
+                case SessionSetting.SearchWait:
+                    _setSearchWait = setting;
+                    break;
+                default:
+                    _setConsistency = setting;
+                    break;
+            }
         }
         // A BEGIN the server accepted opened a transaction on this socket;
         // a COMMIT or a ROLLBACK it answered ended it. That cannot be given
@@ -2300,18 +2358,19 @@ public sealed class SkaidbConnection : DbConnection
 
     /// <summary>
     /// The session setting <paramref name="sql"/> makes when it is exactly
-    /// one <c>SET CONSISTENCY …</c> or one <c>SET SCAN BUDGET …</c>
-    /// statement: the keywords in any case, whitespace as it comes, an
-    /// optional <c>;</c> behind it and <c>--</c> comments anywhere a server
-    /// skips them. The driver reads the words that name the setting and no
-    /// further: <paramref name="setting"/> is the statement without its
-    /// comments, to send again as it is — or null when the next word is
-    /// <c>DEFAULT</c>, which clears the setting. Any other text is not read
-    /// as one, and what the connection knows of its session is left alone.
+    /// one <c>SET CONSISTENCY …</c>, one <c>SET SCAN BUDGET …</c> or one
+    /// <c>SET SEARCH WAIT …</c> statement: the keywords in any case,
+    /// whitespace as it comes, an optional <c>;</c> behind it and <c>--</c>
+    /// comments anywhere a server skips them. The driver reads the words
+    /// that name the setting and no further: <paramref name="setting"/> is
+    /// the statement without its comments, to send again as it is — or null
+    /// when the next word is <c>DEFAULT</c> (or, for the search wait,
+    /// <c>OFF</c>), which clears the setting. Any other text is not read as
+    /// one, and what the connection knows of its session is left alone.
     /// </summary>
-    internal static bool TryReadSetting(string sql, out bool scanBudget, out string? setting)
+    internal static bool TryReadSetting(string sql, out SessionSetting kind, out string? setting)
     {
-        scanBudget = false;
+        kind = SessionSetting.Consistency;
         setting = null;
         int i = 0, n = sql.Length;
         while (i < n && char.IsWhiteSpace(sql[i])) i++;
@@ -2329,12 +2388,27 @@ public sealed class SkaidbConnection : DbConnection
         if (Is(words[1], "CONSISTENCY")) next = 2;
         else if (words.Length >= 3 && Is(words[1], "SCAN") && Is(words[2], "BUDGET"))
         {
-            scanBudget = true;
+            kind = SessionSetting.ScanBudget;
+            next = 3;
+        }
+        else if (words.Length >= 3 && Is(words[1], "SEARCH") && Is(words[2], "WAIT"))
+        {
+            kind = SessionSetting.SearchWait;
             next = 3;
         }
         else return false;
-        setting = words.Length > next && Is(words[next], "DEFAULT") ? null : text;
+        bool cleared = words.Length > next
+            && (Is(words[next], "DEFAULT") || (kind == SessionSetting.SearchWait && Is(words[next], "OFF")));
+        setting = cleared ? null : text;
         return true;
+    }
+
+    /// <summary>Which session setting a <c>SET</c> statement makes (see <see cref="TryReadSetting"/>).</summary>
+    internal enum SessionSetting
+    {
+        Consistency,
+        ScanBudget,
+        SearchWait,
     }
 
     /// <summary>
@@ -4842,7 +4916,7 @@ public sealed class SkaidbConnectionPool : IDisposable
     /// pool's, or the idle set is full. A session its borrower changed is
     /// put back first into the pool's own — the connection string's
     /// <c>Database</c> (<c>default</c> when it names none), no consistency
-    /// override, no scan budget, no transaction open — with the statements
+    /// override, no scan budget, no search wait, no transaction open — with the statements
     /// that takes and no more; a connection that cannot be put back is
     /// disposed.
     /// </summary>
@@ -4850,10 +4924,11 @@ public sealed class SkaidbConnectionPool : IDisposable
     {
         // A pooled connection reaches each borrower in the pool's session,
         // not in the one the borrower before it left: another database (USE,
-        // ChangeDatabase), a SET CONSISTENCY, a SET SCAN BUDGET, a BEGIN
-        // without its COMMIT. What the driver noted of those says what to
-        // send, outside the lock; a borrower that changed nothing costs no
-        // round trip. A connection that cannot be put back is not kept.
+        // ChangeDatabase), a SET CONSISTENCY, a SET SCAN BUDGET, a SET
+        // SEARCH WAIT ON, a BEGIN without its COMMIT. What the driver noted
+        // of those says what to send, outside the lock; a borrower that
+        // changed nothing costs no round trip. A connection that cannot be
+        // put back is not kept.
         bool inPlace = true;
         if (c.Pool == this && c.SessionMoved(_database) && c.IsUsable)
             inPlace = c.RestoreSession(_database);

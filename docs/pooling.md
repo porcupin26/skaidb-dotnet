@@ -175,13 +175,15 @@ warnings. The rules are the same in every skaidb driver
 - **Every borrower gets the pool's own session**, whatever the borrower
   before it did: the database of the pool's connection string (`default`,
   the one a new connection starts in, when it names none), no consistency
-  override, no scan budget, no transaction open. A borrower's `USE` or
-  `ChangeDatabase()`, its `SET CONSISTENCY …`, its `SET SCAN BUDGET …` and a
+  override, no scan budget, no search wait, no transaction open. A
+  borrower's `USE` or `ChangeDatabase()`, its `SET CONSISTENCY …`, its `SET
+  SCAN BUDGET …`, its `SET SEARCH WAIT ON` (or `SetSearchWait(true)`) and a
   `BEGIN` it never ended hold for that checkout only. `Release()` puts the
   session back from what the driver noted of those statements, sending
   only what is needed, in this order: `ROLLBACK`, `USE` of the pool's
-  database, `SET SCAN BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT`. A
-  borrower that changed nothing costs no round trip. If one of them fails
+  database, `SET SCAN BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`, `SET
+  CONSISTENCY DEFAULT`. A borrower that changed nothing — or turned the
+  search wait on and off again — costs no round trip. If one of them fails
   — a server before 0.349 refuses `SET CONSISTENCY DEFAULT`, the pool's
   database was dropped — the connection is disposed instead of kept, and
   the next borrower gets a new one. While a borrower holds a connection

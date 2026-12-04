@@ -129,27 +129,50 @@ settings still go first), and their answer decides the session database as
 usual. A `USE` that is refused there leaves `Database` as it was, and the
 next statement that is not a `USE` enters it first, or fails.
 
-### Session settings: `SET CONSISTENCY`, `SET SCAN BUDGET`
+### Session settings: `SET CONSISTENCY`, `SET SCAN BUDGET`, `SET SEARCH WAIT`
 
-Two more things live on the session and are noted the same way, from the
+Three more things live on the session and are noted the same way, from the
 statement that sets them. When the server has accepted a text that is
-exactly one statement whose first words are `SET CONSISTENCY`, or `SET SCAN
-BUDGET` — keywords in any case, free whitespace, an optional `;` behind it,
-`--` comments skipped — the driver keeps that statement, without its
-comments, as the session's consistency override or scan budget: one of each
-kind, the last one accepted. A statement whose next word is `DEFAULT`
-clears what was kept. A statement run with a parameter (`SET SCAN BUDGET
-ROWS @n`) is kept as the text that was sent, the value in it. Any other
-text changes nothing the driver knows.
+exactly one statement whose first words are `SET CONSISTENCY`, `SET SCAN
+BUDGET` or `SET SEARCH WAIT` — keywords in any case, free whitespace, an
+optional `;` behind it, `--` comments skipped — the driver keeps that
+statement, without its comments, as the session's consistency override,
+scan budget or search wait: one of each kind, the last one accepted. A
+statement whose next word is `DEFAULT` (and `SET SEARCH WAIT OFF`) clears
+what was kept; one the server refused is not noted. A statement run with a
+parameter (`SET SCAN BUDGET ROWS @n`) is kept as the text that was sent,
+the value in it; so is one run in a `SkaidbBatch` or through `Stream()`.
+Any other text changes nothing the driver knows.
 
 On every re-dial the driver sends, after the `USE` and before the statement
-that needed the dial, the kept `SET CONSISTENCY …` and then the kept `SET
-SCAN BUDGET …`. If the new connection refuses one, the statement throws
-that error and is not sent — it does not run under other settings than the
-application made — and the next statement dials again.
+that needed the dial, the kept `SET CONSISTENCY …`, then the kept `SET SCAN
+BUDGET …`, then the kept `SET SEARCH WAIT ON`. If the new connection
+refuses one, the statement throws that error and is not sent — it does not
+run under other settings than the application made — and the next
+statement dials again.
 
-`Close()` ends the session and forgets both; `Database` is a property of
+`Close()` ends the session and forgets them; `Database` is a property of
 the connection and stays.
+
+### `SetSearchWait(bool on)`, `SetSearchWaitAsync(bool on, CancellationToken cancellationToken = default)` → `Task`
+
+Sends `SET SEARCH WAIT ON` (`on`) or `SET SEARCH WAIT DEFAULT` (`!on`) on
+the open connection; the method and the statement are one setting, noted
+and sent again after a re-dial as above, and put back by a pool. With it
+on, an `INSERT`, `UPDATE` or `DELETE` outside a transaction answers only
+once its rows are searchable (full-text search indexes committed on the
+members holding them, up to the statement timeout), so a search that
+follows sees the write. A wait that fell short throws `cluster error:
+search wait not met: the write is applied, but N of M members …` — the
+write **is** applied. It has no effect inside a transaction: neither the
+transaction's writes nor its `COMMIT` wait. A server that does not know the
+statement refuses it (`SkaidbException`), and nothing is noted. Turn it on
+only once every member of the cluster runs a release that knows it: a
+re-dialled connection sends it again, and a member of an earlier release
+refuses it, and with it every statement after it on that connection.
+`SetSearchWaitAsync` answers through the task like the driver's other
+Async methods: a token cancelled beforehand sends nothing, a failure faults
+the task.
 
 ### `Transaction<T>(Func<SkaidbConnection, T> body, int attempts = 3, string begin = "BEGIN")` → `T`
 
@@ -267,7 +290,8 @@ See [streaming.md](streaming.md#following-a-stream).
 Closes the socket and drops the prepared-statement cache; `IsOpen` and
 `IsUsable` become false and `State` is `Closed`. The connection's settings
 stay, `Database` included: `Open()` dials again. The session is over, and
-with it what `SET CONSISTENCY` and `SET SCAN BUDGET` statements set in it.
+with it what `SET CONSISTENCY`, `SET SCAN BUDGET` and `SET SEARCH WAIT`
+statements set in it.
 A `Stream()` still open ends with the socket: its enumerator
 throws `the stream ended with its connection: …` when advanced, and
 disposing it touches nothing of the connection `Open()` dials next. Raises
@@ -312,7 +336,7 @@ Behaviour of the three `Execute*` methods:
    socket finds it dead (a zero-timeout poll before anything is written:
    closed or reset by the peer, or holding bytes nobody asked for), the
    connection re-dials first (seed walk, handshake, Hello, `USE`, the
-   session's `SET CONSISTENCY` and `SET SCAN BUDGET`), clearing the
+   session's `SET CONSISTENCY`, `SET SCAN BUDGET` and `SET SEARCH WAIT`), clearing the
    prepared-statement cache. Inside a transaction —
    `SkaidbConnection.Transaction()`'s, or one a `BEGIN` statement opened —
    it throws instead, and a `ROLLBACK` is answered without being sent (see
@@ -406,8 +430,8 @@ that is broken, belongs to an ejected/not-ready/departed member, was not
 handed out by this pool, or would exceed `maxsize`. Before it keeps one, it
 puts the session back into the pool's own — `ROLLBACK` of a transaction
 left open, `USE` of the pool's database (`default` when the connection
-string names none), `SET SCAN BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT`,
-each only if the borrower changed it — and disposes the connection if that
+string names none), `SET SCAN BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`,
+`SET CONSISTENCY DEFAULT`, each only if the borrower changed it — and disposes the connection if that
 fails ([pooling.md](pooling.md#semantics)). `Dispose()` closes the
 idle connections and stops the background timer that re-probes ejected
 members and refreshes discovery.

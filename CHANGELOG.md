@@ -4,6 +4,32 @@ All notable changes to the skaidb C# / .NET driver. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/). Release dates are UTC.
 
+## [Unreleased]
+
+### Added
+- **`SET SEARCH WAIT` is kept as session state, and
+  `SetSearchWait(bool)` / `SetSearchWaitAsync(bool)` set it.** With the
+  session's search wait on (a server ≥ 0.362), an `INSERT`, `UPDATE` or
+  `DELETE` outside a transaction answers only once its rows are searchable,
+  so a full-text search right after a write sees it. It lives on the
+  server's session like the scan budget, and is noted the same way: a
+  statement the server accepted that is exactly one `SET SEARCH WAIT ON`
+  (any case, an optional `;`, `--` comments skipped) is kept, and `SET
+  SEARCH WAIT OFF` or `SET SEARCH WAIT DEFAULT` clears it; one the server
+  refused is not noted. Every re-dial sends it again, after the session
+  database, the consistency override and the scan budget, and before the
+  statement that needed the dial; if the new connection refuses it, the
+  statement fails with that error and is not sent. A pool puts a
+  borrower's search wait back with one `SET SEARCH WAIT DEFAULT` (after
+  `SET SCAN BUDGET DEFAULT`, before `SET CONSISTENCY DEFAULT`); a borrower
+  that turned it on and off again costs no round trip. `Close()` forgets
+  it. `SkaidbConnection.SetSearchWait(true)` sends `SET SEARCH WAIT ON`,
+  `SetSearchWait(false)` `SET SEARCH WAIT DEFAULT`: the method and the
+  statement are one setting. It has no effect inside a transaction. Turn it
+  on only once every member of the cluster runs a release that knows it: a
+  re-dialled connection sends it again, and a member of an earlier release
+  refuses it, and with it every statement after it on that connection.
+
 ## [1.5.2] - 2026-11-16
 
 ### Fixed
@@ -476,6 +502,7 @@ run against a live server: the fixes below are what that found.
 - The example moved to `examples/Basic`; the library, tests and examples are
   in `Skaidb.sln`.
 
+[Unreleased]: https://github.com/porcupin26/skaidb-dotnet/compare/v1.5.2...HEAD
 [1.5.2]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.5.2
 [1.5.1]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.5.1
 [1.5.0]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.5.0
