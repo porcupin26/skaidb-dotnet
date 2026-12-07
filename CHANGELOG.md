@@ -6,6 +6,8 @@ All notable changes to the skaidb C# / .NET driver. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-07
+
 ### Added
 - **`SET SEARCH WAIT` is kept as session state, and
   `SetSearchWait(bool)` / `SetSearchWaitAsync(bool)` set it.** With the
@@ -502,7 +504,8 @@ run against a live server: the fixes below are what that found.
 - The example moved to `examples/Basic`; the library, tests and examples are
   in `Skaidb.sln`.
 
-[Unreleased]: https://github.com/porcupin26/skaidb-dotnet/compare/v1.5.2...HEAD
+[Unreleased]: https://github.com/porcupin26/skaidb-dotnet/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.6.0
 [1.5.2]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.5.2
 [1.5.1]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.5.1
 [1.5.0]: https://github.com/porcupin26/skaidb-dotnet/releases/tag/v1.5.0
