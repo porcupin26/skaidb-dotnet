@@ -68,7 +68,7 @@ jobs:
           # (SSPL-1.0 is neither); the package must carry the LICENSE file.
           unzip -p "artifacts/Skaidb.$VERSION.nupkg" Skaidb.nuspec | grep -q '<license type="file">LICENSE</license>'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nupkg
           path: artifacts/*nupkg

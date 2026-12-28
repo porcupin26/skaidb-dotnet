@@ -48,7 +48,7 @@ jobs:
           # The unit suite asserted DriverVersion == <Version> and that the
           # Hello frame carries it; this pins the packaged artifact to the same number.
           echo "Hello version source: Skaidb.csproj <Version>$ver</Version>"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.dotnet == '8.0.x'
         with:
           name: nupkg
