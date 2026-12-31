@@ -71,6 +71,46 @@ public enum SkaidbAuthMechanism : byte
 public class SkaidbException : DbException
 {
     public SkaidbException(string message) : base(message) { }
+
+    /// <summary>Classifies a server reply. A code alone never authorizes replaying a write.</summary>
+    public string? ServerCode
+    {
+        get
+        {
+            string msg = Message;
+            if (msg.StartsWith("batch row ", StringComparison.Ordinal) && msg.EndsWith(" rows applied before it)", StringComparison.Ordinal)) {
+                if (!msg.EndsWith(" (0 rows applied before it)", StringComparison.Ordinal)) return "partial_write";
+                msg = msg.Substring(msg.IndexOf(": ", StringComparison.Ordinal) + 2);
+            }
+            if (msg.Contains("; rows of this statement that were written before that and stay: ", StringComparison.Ordinal) ||
+                msg.Contains("statement had already written part of its rows", StringComparison.Ordinal)) return "partial_write";
+            if (msg.StartsWith("cluster error: ", StringComparison.Ordinal)) msg = msg.Substring("cluster error: ".Length);
+            if (msg.StartsWith("CAS outcome unknown:", StringComparison.Ordinal) ||
+                msg.StartsWith("COMMIT outcome unknown:", StringComparison.Ordinal) ||
+                msg.StartsWith("write outcome unknown:", StringComparison.Ordinal) ||
+                msg.StartsWith("write quorum not met: 0/", StringComparison.Ordinal)) return "outcome_unknown";
+            if (msg.StartsWith("CAS partial outcome:", StringComparison.Ordinal)) return "partial_write";
+            if (msg.StartsWith("write quorum not met:", StringComparison.Ordinal)) return "under_replicated";
+            if (msg.StartsWith("CAS applied;", StringComparison.Ordinal) ||
+                msg.StartsWith("search wait not met: the write is applied", StringComparison.Ordinal)) return "applied";
+            if (msg.Contains("not applied; safe to retry", StringComparison.Ordinal)
+                || (msg.StartsWith("COMMIT ", StringComparison.Ordinal) && msg.Contains("nothing was applied", StringComparison.Ordinal))) return "not_applied";
+            if (msg.StartsWith("read quorum not met:", StringComparison.Ordinal) ||
+                msg.StartsWith("search incomplete:", StringComparison.Ordinal) ||
+                msg.StartsWith("the members do not have the same rows for this search yet", StringComparison.Ordinal)) return "read_quorum";
+            if (msg.StartsWith("the search index is behind", StringComparison.Ordinal)) return "search_index_behind";
+            if (msg.StartsWith("resource limit: scan budget exceeded", StringComparison.Ordinal) ||
+                msg.StartsWith("scan budget exceeded", StringComparison.Ordinal)) return "scan_budget";
+            if (msg.StartsWith("unique violation:", StringComparison.Ordinal)) return "duplicate_key";
+            if (msg.StartsWith("check violation:", StringComparison.Ordinal)) return "check_violation";
+            if (msg.StartsWith("unsupported: search index '", StringComparison.Ordinal) &&
+                msg.EndsWith("' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly", StringComparison.Ordinal)) return "not_ready";
+            if (msg.StartsWith("resyncing:", StringComparison.Ordinal) ||
+                msg.StartsWith("not ready:", StringComparison.Ordinal)) return "not_ready";
+            if (msg.StartsWith("transaction conflict:", StringComparison.Ordinal)) return "transaction_conflict";
+            return null;
+        }
+    }
     public SkaidbException(string message, Exception inner) : base(message, inner) { }
 }
 
